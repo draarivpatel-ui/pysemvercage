@@ -1,5 +1,7 @@
 # pysemvercage
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/draarivpatel-ui/pysemvercage/badge)](https://scorecard.dev/viewer/?uri=github.com/draarivpatel-ui/pysemvercage)
+
 `pysemvercage` is a zero-dependency, stdlib-only Python security firewall for
 strict SemVer 2.0.0, PEP 440 versions, PEP 508 requirement lines,
 `requirements.txt` files, `pyproject.toml` dependency arrays, and version

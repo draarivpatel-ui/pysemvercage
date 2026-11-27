@@ -169,7 +169,7 @@ class PackagingMetadataTests(PySemverCageTestCase):
         self.assertIn("id-token: write", text)
         self.assertIn("environment:", text)
         self.assertIn("name: pypi", text)
-        self.assertIn("pypa/gh-action-pypi-publish@release/v1", text)
+        self.assertIn("pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086", text)
         self.assertNotIn("password:", text)
         self.assertNotIn("PYPI_TOKEN", text)
 
