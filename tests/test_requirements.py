@@ -362,5 +362,62 @@ for index, case in enumerate(_injection_cases):
     add_case(RequirementFindingTests, "injection_{:02d}".format(index), RequirementFindingTests.check_requirement_code, *case)
 
 
+class RequirementsPipCompatibilityRegressionTests(PySemverCageTestCase):
+    def test_concatenated_continuation_cannot_hide_extra_index(self):
+        result = audit_requirements_txt("--extra-index-\\\nurl https://evil.invalid/simple\n")
+        self.assertIn(AUDIT_CODES["EXTRA_INDEX_URL"], codes(result))
+        self.assertFalse(result.allowed)
+
+    def test_unambiguous_long_option_abbreviations_are_audited(self):
+        cases = [
+            ("--extra-index https://evil.invalid/simple\n", AUDIT_CODES["EXTRA_INDEX_URL"]),
+            ("--index https://evil.invalid/simple\n", AUDIT_CODES["UNTRUSTED_INDEX_HOST"]),
+            ("--trusted evil.invalid\n", AUDIT_CODES["TRUSTED_HOST"]),
+        ]
+        for text, code in cases:
+            with self.subTest(text=text):
+                self.assertIn(code, codes(audit_requirements_txt(text)))
+
+    def test_every_option_on_an_option_line_is_audited(self):
+        result = audit_requirements_txt("--pre --extra-index-url https://evil.invalid/simple\n")
+        self.assertIn(AUDIT_CODES["PRERELEASE_ENABLEMENT"], codes(result))
+        self.assertIn(AUDIT_CODES["EXTRA_INDEX_URL"], codes(result))
+
+    def test_attached_short_option_values_are_audited(self):
+        cases = [
+            ("-r../x\n", AUDIT_CODES["REQUIREMENT_TRAVERSAL"]),
+            ("-c../x\n", AUDIT_CODES["REQUIREMENT_TRAVERSAL"]),
+            ("-ihttps://evil.invalid/simple\n", AUDIT_CODES["UNTRUSTED_INDEX_HOST"]),
+            ("-fhttps://evil.invalid/links\n", AUDIT_CODES["FIND_LINKS"]),
+        ]
+        for text, code in cases:
+            with self.subTest(text=text):
+                self.assertIn(code, codes(audit_requirements_txt(text)))
+
+    def test_attached_editable_vcs_target_is_audited_as_direct_reference(self):
+        result = audit_requirements_txt("-egit+https://evil.invalid/repo.git\n")
+        self.assertIn(AUDIT_CODES["MUTABLE_VCS_REFERENCE"], codes(result))
+        self.assertNotIn(AUDIT_CODES["UNPINNED_DEPENDENCY"], codes(result))
+
+    def test_value_taking_option_consumes_dash_prefixed_value(self):
+        result = audit_requirements_txt("--index-url --pre\n")
+        self.assertNotIn(AUDIT_CODES["PRERELEASE_ENABLEMENT"], codes(result))
+        self.assertIn(ERROR["MALFORMED_REQUIREMENT"], codes(result))
+
+    def test_findings_cap_fails_closed_instead_of_hiding_later_critical_findings(self):
+        from pysemvercage import SemverPolicy
+
+        policy = SemverPolicy(max_findings=5)
+        text = "--unknown-a\n--unknown-b\n--unknown-c\n--unknown-d\n--unknown-e\n--extra-index-url https://evil.invalid/simple\n"
+        result = audit_requirements_txt(text, policy)
+        self.assertFalse(result.allowed)
+        self.assertIn(AUDIT_CODES["MAX_FINDINGS"], codes(result))
+
+    def test_local_find_links_is_blocked_in_balanced_policy(self):
+        result = audit_requirements_txt("--find-links ./packages\n", "balanced")
+        self.assertFalse(result.allowed)
+        self.assertIn(AUDIT_CODES["FIND_LINKS"], codes(result))
+
+
 if __name__ == "__main__":
     unittest.main()

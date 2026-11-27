@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from ._text import (
+    control_offset,
     format_offset,
     has_bidi,
     looks_non_latin_confusable,
@@ -16,7 +17,7 @@ from ._text import (
 )
 from .errors import PYSEMVERCAGE_ERROR_CODES as ERROR
 from .errors import RequirementParseError, SemverCageError
-from .model import SemverAuditResult, SemverFinding
+from .model import SemverAuditResult, SemverFinding, severity_rank
 from .pep440 import Pep440Version, compare_pep440, parse_pep440, parse_pep440_specifier
 from .policy import SemverPolicy, get_policy
 from .requirement import ParsedRequirement, normalize_pep503_name, parse_requirement_line
@@ -38,6 +39,7 @@ AUDIT_CODES: Dict[str, str] = {
     "CREDENTIALS_IN_URL": "PYSEMVERCAGE_CREDENTIALS_IN_URL",
     "INSECURE_HTTP_URL": "PYSEMVERCAGE_INSECURE_HTTP_URL",
     "UNTRUSTED_INDEX_HOST": "PYSEMVERCAGE_UNTRUSTED_INDEX_HOST",
+    "NO_INDEX": "PYSEMVERCAGE_NO_INDEX",
     "EXTRA_INDEX_URL": "PYSEMVERCAGE_EXTRA_INDEX_URL",
     "TRUSTED_HOST": "PYSEMVERCAGE_TRUSTED_HOST",
     "FIND_LINKS": "PYSEMVERCAGE_FIND_LINKS",
@@ -103,6 +105,36 @@ _BENIGN_OPTIONS = {
     "--user",
     "--system",
 }
+_PIP_LONG_OPTIONS = {
+    "--index-url": True,
+    "--pypi-url": True,
+    "--extra-index-url": True,
+    "--no-index": False,
+    "--no-verify": False,
+    "--constraint": True,
+    "--requirement": True,
+    "--editable": True,
+    "--find-links": True,
+    "--no-binary": True,
+    "--only-binary": True,
+    "--prefer-binary": False,
+    "--require-hashes": False,
+    "--pre": False,
+    "--all-releases": True,
+    "--only-final": True,
+    "--trusted-host": True,
+    "--use-feature": True,
+    "--hash": True,
+    "--config-settings": True,
+}
+_PIP_SHORT_OPTIONS = {
+    "-i": "--index-url",
+    "-c": "--constraint",
+    "-r": "--requirement",
+    "-e": "--editable",
+    "-f": "--find-links",
+    "-C": "--config-settings",
+}
 
 
 @dataclass
@@ -132,6 +164,15 @@ def _add_finding(
     details: Optional[Mapping[str, Any]] = None,
 ) -> None:
     if len(findings) >= policy.max_findings:
+        if code == AUDIT_CODES["MAX_FINDINGS"] or any(finding.code == AUDIT_CODES["MAX_FINDINGS"] for finding in findings):
+            return
+        lowest_index = min(range(len(findings)), key=lambda index: severity_rank(findings[index].severity))
+        findings[lowest_index] = SemverFinding(
+            code=AUDIT_CODES["MAX_FINDINGS"],
+            message="finding limit reached; audit fails closed because later findings may be hidden",
+            severity="critical",
+            details={"max_findings": policy.max_findings, "triggering_code": code},
+        )
         return
     findings.append(
         SemverFinding(
@@ -144,6 +185,21 @@ def _add_finding(
             details=dict(details or {}),
         )
     )
+
+
+def _merge_findings(findings: List[SemverFinding], additions: Iterable[SemverFinding], policy: SemverPolicy) -> None:
+    for finding in additions:
+        _add_finding(
+            findings,
+            policy,
+            finding.code,
+            finding.message,
+            finding.severity,
+            line=finding.line,
+            column=finding.column,
+            source=finding.source,
+            details=finding.details,
+        )
 
 
 def _result(subject: str, policy: SemverPolicy, findings: Sequence[SemverFinding], stats: Optional[Mapping[str, Any]] = None) -> SemverAuditResult:
@@ -180,22 +236,20 @@ def _audit_text_safety(
 ) -> None:
     if "\x00" in text:
         _add_finding(findings, policy, ERROR["NUL_BYTE"], field_name + " contains a NUL byte", "critical", line=line, column=text.index("\x00"), source=source)
-    for index, character in enumerate(text):
-        codepoint = ord(character)
-        allowed = character == "\t" or (allow_newline and character in "\r\n")
-        if (codepoint < 0x20 or codepoint == 0x7F) and not allowed:
-            _add_finding(
-                findings,
-                policy,
-                ERROR["CONTROL_CHARACTER"],
-                field_name + " contains a control character",
-                "critical",
-                line=line,
-                column=index,
-                source=source,
-                details={"codepoint": codepoint},
-            )
-            break
+    control_index = control_offset(text, allow_tab=True, allow_newline=allow_newline)
+    if control_index is not None:
+        codepoint = ord(text[control_index])
+        _add_finding(
+            findings,
+            policy,
+            ERROR["CONTROL_CHARACTER"],
+            field_name + " contains a control character",
+            "critical",
+            line=line,
+            column=control_index,
+            source=source,
+            details={"codepoint": codepoint},
+        )
     offset = format_offset(text)
     if offset is not None:
         _add_finding(
@@ -258,6 +312,68 @@ def _split_option_value(tokens: Sequence[str], index: int = 0) -> Tuple[str, Opt
     if index + 1 < len(tokens):
         return token, tokens[index + 1], False
     return token, None, False
+
+
+def _resolve_long_option(raw_name: str) -> str:
+    if raw_name in _PIP_LONG_OPTIONS:
+        return raw_name
+    matches = [name for name in _PIP_LONG_OPTIONS if name.startswith(raw_name)]
+    if len(matches) == 1:
+        return matches[0]
+    return raw_name
+
+
+def _scan_pip_options(tokens: Sequence[str]) -> Tuple[Tuple[str, str, Optional[str], bool], ...]:
+    """Scan pip options the way optparse does, including abbreviations.
+
+    Returned tuples are (raw name, canonical name, value, recognized). Values
+    are consumed even when they start with a dash, matching optparse behavior.
+    """
+
+    output = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not token.startswith("-") or token == "-":
+            index += 1
+            continue
+        raw = token
+        canonical = token
+        value: Optional[str] = None
+        recognized = False
+        consumed = 1
+        if token.startswith("--"):
+            raw_name, separator, inline_value = token.partition("=")
+            raw = raw_name
+            canonical = _resolve_long_option(raw_name)
+            recognized = canonical in _PIP_LONG_OPTIONS
+            if recognized and _PIP_LONG_OPTIONS[canonical]:
+                if separator:
+                    value = inline_value if inline_value else None
+                elif index + 1 < len(tokens):
+                    value = tokens[index + 1]
+                    consumed = 2
+        else:
+            short = token[:2]
+            if short in _PIP_SHORT_OPTIONS:
+                raw = short
+                canonical = _PIP_SHORT_OPTIONS[short]
+                recognized = True
+                if len(token) > 2:
+                    value = token[2:]
+                elif index + 1 < len(tokens):
+                    value = tokens[index + 1]
+                    consumed = 2
+        output.append((raw, canonical, value, recognized))
+        index += consumed
+    return tuple(output)
+
+
+def _find_editable_target(tokens: Sequence[str]) -> Tuple[Optional[str], bool]:
+    for _raw, canonical, value, recognized in _scan_pip_options(tokens):
+        if recognized and canonical == "--editable":
+            return value, True
+    return None, False
 
 
 def _safe_urlsplit(url: str) -> Tuple[Optional[urllib.parse.SplitResult], Optional[str]]:
@@ -447,6 +563,9 @@ def _audit_index_or_links_url(
     if not url:
         _add_finding(findings, policy, ERROR["MALFORMED_REQUIREMENT"], option + " is missing its URL value", "high", line=line, source=source)
         return
+    if url.startswith("-"):
+        _add_finding(findings, policy, ERROR["MALFORMED_REQUIREMENT"], option + " does not contain a URL host", "high", line=line, source=source)
+        return
     is_vcs, is_local = _audit_url_hazards(url, option, findings, policy, line=line, source=source)
     parts, _error = _safe_urlsplit(url)
     host = _host_from_parts(parts) if parts is not None else ""
@@ -480,8 +599,6 @@ def _audit_index_or_links_url(
         )
     if option in ("--find-links", "-f"):
         severity = "high" if not trusted else "medium"
-        if is_local:
-            severity = "medium"
         _add_finding(
             findings,
             policy,
@@ -546,72 +663,101 @@ def _audit_option_line(
     if not tokens:
         _add_finding(findings, policy, ERROR["MALFORMED_REQUIREMENT"], "pip option line cannot be tokenized", "high", line=line_number, source=source)
         return
-    name, value, _inline = _split_option_value(tokens, 0)
-    aliases = {"-i": "--index-url", "-f": "--find-links", "-r": "--requirement", "-c": "--constraint"}
-    canonical = aliases.get(name, name)
-    if canonical in ("--extra-index-url", "--index-url", "--find-links"):
-        _audit_index_or_links_url(canonical, value, findings, policy, line=line_number, source=source)
+    scanned = _scan_pip_options(tokens)
+    if not scanned:
+        _add_finding(findings, policy, ERROR["MALFORMED_REQUIREMENT"], "pip option line contains no options", "high", line=line_number, source=source)
         return
-    if canonical == "--trusted-host":
+    for raw, canonical, value, recognized in scanned:
+        if not recognized:
+            if raw in _BENIGN_OPTIONS or canonical in _BENIGN_OPTIONS:
+                continue
+            _add_finding(
+                findings,
+                policy,
+                AUDIT_CODES["UNKNOWN_PIP_OPTION"],
+                "requirements file contains an unrecognized pip option",
+                "medium",
+                line=line_number,
+                source=source,
+                details={"option": raw},
+            )
+            continue
+        if canonical in ("--extra-index-url", "--index-url", "--pypi-url", "--find-links"):
+            audit_name = "--index-url" if canonical == "--pypi-url" else canonical
+            _audit_index_or_links_url(audit_name, value, findings, policy, line=line_number, source=source)
+            continue
+        if canonical == "--trusted-host":
+            _add_finding(
+                findings,
+                policy,
+                AUDIT_CODES["TRUSTED_HOST"],
+                "trusted-host disables normal TLS certificate verification for a package host",
+                "critical",
+                line=line_number,
+                source=source,
+                details={"host": value},
+            )
+            continue
+        if canonical == "--no-index":
+            _add_finding(
+                findings,
+                policy,
+                AUDIT_CODES["NO_INDEX"],
+                "no-index disables normal package index resolution and shifts trust to alternate artifact locations",
+                "high",
+                line=line_number,
+                source=source,
+            )
+            continue
+        if canonical == "--no-verify":
+            _add_finding(
+                findings,
+                policy,
+                AUDIT_CODES["NO_VERIFY"],
+                "no-verify disables artifact verification",
+                "critical",
+                line=line_number,
+                source=source,
+            )
+            continue
+        if canonical in ("--pre", "--all-releases"):
+            _add_finding(
+                findings,
+                policy,
+                AUDIT_CODES["PRERELEASE_ENABLEMENT"],
+                "requirements file enables prerelease dependency resolution",
+                "medium",
+                line=line_number,
+                source=source,
+                details={"option": canonical},
+            )
+            continue
+        if canonical in ("--requirement", "--constraint"):
+            _audit_include_path(canonical, value, findings, policy, line=line_number, source=source)
+            continue
+        if canonical == "--require-hashes":
+            _add_finding(
+                findings,
+                policy,
+                AUDIT_CODES["MISSING_HASH"],
+                "hash-checking mode is declared, but every install requirement still needs a strong per-artifact hash for strict enforcement",
+                "info",
+                line=line_number,
+                source=source,
+            )
+            continue
+        if canonical in ("--no-binary", "--only-binary", "--prefer-binary", "--only-final", "--hash", "--config-settings"):
+            continue
         _add_finding(
             findings,
             policy,
-            AUDIT_CODES["TRUSTED_HOST"],
-            "trusted-host disables normal TLS certificate verification for a package host",
-            "critical",
-            line=line_number,
-            source=source,
-            details={"host": value},
-        )
-        return
-    if canonical == "--no-verify":
-        _add_finding(
-            findings,
-            policy,
-            AUDIT_CODES["NO_VERIFY"],
-            "no-verify disables artifact verification",
-            "critical",
-            line=line_number,
-            source=source,
-        )
-        return
-    if canonical == "--pre":
-        _add_finding(
-            findings,
-            policy,
-            AUDIT_CODES["PRERELEASE_ENABLEMENT"],
-            "requirements file enables prerelease dependency resolution globally",
+            AUDIT_CODES["UNKNOWN_PIP_OPTION"],
+            "requirements file contains a pip option outside the audited resolution model",
             "medium",
             line=line_number,
             source=source,
+            details={"option": canonical},
         )
-        return
-    if canonical in ("--requirement", "--constraint"):
-        _audit_include_path(canonical, value, findings, policy, line=line_number, source=source)
-        return
-    if canonical == "--require-hashes":
-        _add_finding(
-            findings,
-            policy,
-            AUDIT_CODES["MISSING_HASH"],
-            "hash-checking mode is declared, but every install requirement still needs a strong per-artifact hash for strict enforcement",
-            "info",
-            line=line_number,
-            source=source,
-        )
-        return
-    if canonical in _BENIGN_OPTIONS:
-        return
-    _add_finding(
-        findings,
-        policy,
-        AUDIT_CODES["UNKNOWN_PIP_OPTION"],
-        "requirements file contains an unrecognized pip option",
-        "medium",
-        line=line_number,
-        source=source,
-        details={"option": name},
-    )
 
 
 def _extract_hashes(line: str) -> Tuple[str, List[Tuple[str, str]], List[str]]:
@@ -948,13 +1094,9 @@ def _audit_logical_line(
     if token_error is not None:
         _add_finding(findings, policy, ERROR["MALFORMED_REQUIREMENT"], "requirement line has unbalanced quoting: " + token_error, "high", line=line_number, source=source)
     first = tokens[0] if tokens else uncommented.split(None, 1)[0]
-    editable = first in ("-e", "--editable") or first.startswith("--editable=")
-    include_option = first in ("-r", "--requirement", "-c", "--constraint") or first.startswith(("--requirement=", "--constraint="))
-    option_like = first.startswith("-") and not editable
-    if option_like:
+    editable_target, editable = _find_editable_target(tokens) if first.startswith("-") else (None, False)
+    if first.startswith("-") and not editable:
         _audit_option_line(uncommented, tokens, findings, policy, line_number=line_number, source=source)
-        return findings, None, 0
-    if include_option:
         return findings, None, 0
 
     core, hashes, unexpected_hash_tokens = _extract_hashes(uncommented)
@@ -988,22 +1130,16 @@ def _audit_logical_line(
             )
 
     if editable:
-        target = ""
-        if first.startswith("--editable="):
-            target = first.split("=", 1)[1]
-        elif len(tokens) > 1:
-            target = tokens[1]
+        target = editable_target or ""
         if not target:
             _add_finding(findings, policy, ERROR["MALFORMED_REQUIREMENT"], "editable requirement is missing its target", "high", line=line_number, source=source)
             strong_hashes = _audit_hashes(hashes, findings, policy, line=line_number, source=source, installable=enforce_hashes)
             return findings, None, strong_hashes
-        if _looks_like_bare_direct_target(target):
-            _audit_direct_reference(target, findings, policy, line=line_number, source=source, editable=True)
-            strong_hashes = _audit_hashes(hashes, findings, policy, line=line_number, source=source, installable=enforce_hashes)
-            name = _egg_name(target)
-            entry = _Entry(name, normalize_pep503_name(name), name, "", target, line_number, source, True, tuple(hashes), True)
-            return findings, entry, strong_hashes
-        core = target
+        _audit_direct_reference(target, findings, policy, line=line_number, source=source, editable=True)
+        strong_hashes = _audit_hashes(hashes, findings, policy, line=line_number, source=source, installable=enforce_hashes)
+        name = _egg_name(target)
+        entry = _Entry(name, normalize_pep503_name(name), name, "", target, line_number, source, True, tuple(hashes), True)
+        return findings, entry, strong_hashes
 
     if _looks_like_bare_direct_target(core):
         _audit_direct_reference(core, findings, policy, line=line_number, source=source, editable=editable)
@@ -1100,7 +1236,7 @@ def _logical_lines(text: str) -> Tuple[List[Tuple[int, str]], int]:
             else:
                 break
         if backslash_count % 2 == 1:
-            current += raw[:-1] + " "
+            current += raw[:-1]
             continue
         current += raw
         output.append((current_start, current))
@@ -1173,7 +1309,7 @@ def audit_requirement(requirement: str, policy: Optional[Union[str, SemverPolicy
             column=next((index for index, character in enumerate(text) if character in "\r\n"), None),
         )
     line_findings, entry, hash_count = _audit_logical_line(text, 1, active_policy)
-    findings.extend(line_findings)
+    _merge_findings(findings, line_findings, active_policy)
     entries = [entry] if entry is not None else []
     _audit_name_collisions(entries, findings, active_policy)
     stats = {"requirements": 1 if entry is not None else 0, "strong_hashes": hash_count, "lines": 1}
@@ -1211,14 +1347,12 @@ def audit_requirements_txt(requirements_text: str, policy: Optional[Union[str, S
     install_count = 0
     for line_number, line in lines:
         line_findings, entry, strong_hashes = _audit_logical_line(line, line_number, active_policy)
-        findings.extend(line_findings)
+        _merge_findings(findings, line_findings, active_policy)
         total_strong_hashes += strong_hashes
         if entry is not None:
             entries.append(entry)
             install_count += 1
     _audit_name_collisions(entries, findings, active_policy)
-    if len(findings) >= active_policy.max_findings:
-        findings = findings[: active_policy.max_findings]
     stats = {
         "lines": len(lines),
         "requirements": install_count,
@@ -1340,7 +1474,7 @@ def audit_pyproject(toml_text_or_dict: Union[str, bytes, Mapping[str, Any]], pol
     total_strong_hashes = 0
     for source, requirement in requirements:
         line_findings, entry, strong_hashes = _audit_logical_line(requirement, None, active_policy, source=source, enforce_hashes=False)
-        findings.extend(line_findings)
+        _merge_findings(findings, line_findings, active_policy)
         total_strong_hashes += strong_hashes
         if entry is not None:
             entries.append(entry)

@@ -24,6 +24,62 @@ _PRE_ALIASES = {
 _POST_ALIASES = {"post": "post", "rev": "post", "r": "post"}
 _PRE_ORDER = {"a": 0, "b": 1, "rc": 2}
 _DEV_SENTINEL = 1 << 62
+_MODEL_MAX_NUMERIC_VALUE = 2147483647
+_MODEL_MAX_RELEASE_PARTS = 128
+_MODEL_MAX_IDENTIFIERS = 256
+_MODEL_MAX_IDENTIFIER_BYTES = 512
+
+
+def _validate_model_integer(value: int, field_name: str) -> None:
+    if type(value) is not int or value < 0 or value > _MODEL_MAX_NUMERIC_VALUE:
+        raise Pep440ParseError(ERROR["MALFORMED_PEP440"], field_name + " must be a non-negative integer within the supported numeric bound")
+
+
+def _validate_optional_model_integer(value: Optional[int], field_name: str) -> None:
+    if value is not None:
+        _validate_model_integer(value, field_name)
+
+
+def _validate_model_release(values: Tuple[int, ...]) -> None:
+    if not values:
+        raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "release must contain at least one component")
+    if len(values) > _MODEL_MAX_RELEASE_PARTS:
+        raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "release contains too many components")
+    for component in values:
+        _validate_model_integer(component, "release component")
+
+
+def _validate_model_pre(value: Optional[Tuple[str, int]]) -> None:
+    if value is None:
+        return
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "prerelease must be a phase and number pair")
+    if value[0] not in _PRE_ORDER:
+        raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "prerelease phase must be a, b, or rc")
+    _validate_model_integer(value[1], "prerelease number")
+
+
+def _validate_model_local(values: Tuple[str, ...]) -> None:
+    if len(values) > _MODEL_MAX_IDENTIFIERS:
+        raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version contains too many identifiers")
+    for label in values:
+        if type(label) is not str or not label:
+            raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version identifiers must be non-empty strings")
+        try:
+            label_size = len(label.encode("ascii"))
+        except UnicodeEncodeError as error:
+            raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version identifiers must contain only ASCII letters and digits") from error
+        if label_size > _MODEL_MAX_IDENTIFIER_BYTES:
+            raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version identifier exceeds the supported byte bound")
+        if not all(ascii_identifier(character) for character in label):
+            raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version identifiers must be normalized ASCII letters and digits")
+        if label.isdigit():
+            if len(label) > 19:
+                raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version numeric identifier exceeds the supported numeric bound")
+            if len(label) > 1 and label.startswith("0"):
+                raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version numeric identifiers must be normalized without leading zeros")
+            if int(label, 10) > _MODEL_MAX_NUMERIC_VALUE:
+                raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version numeric identifier exceeds the supported numeric bound")
 
 
 @harden_frozen_dataclass
@@ -39,10 +95,23 @@ class Pep440Version:
     local: Tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "release", tuple(self.release))
-        object.__setattr__(self, "local", tuple(self.local))
-        if self.pre is not None:
-            object.__setattr__(self, "pre", (self.pre[0], self.pre[1]))
+        _validate_model_integer(self.epoch, "epoch")
+        if not isinstance(self.release, (list, tuple)):
+            raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "release must be a list or tuple of integer components")
+        release = tuple(self.release)
+        _validate_model_release(release)
+        if not isinstance(self.local, (list, tuple)):
+            raise Pep440ParseError(ERROR["MALFORMED_PEP440"], "local version must be a list or tuple of identifiers")
+        local = tuple(self.local)
+        _validate_model_local(local)
+        pre = self.pre
+        _validate_model_pre(pre)
+        _validate_optional_model_integer(self.post, "postrelease number")
+        _validate_optional_model_integer(self.dev, "devrelease number")
+        object.__setattr__(self, "release", release)
+        object.__setattr__(self, "local", local)
+        if pre is not None:
+            object.__setattr__(self, "pre", (pre[0], pre[1]))
 
     @property
     def is_prerelease(self) -> bool:
@@ -132,13 +201,15 @@ def _consume_phase_number(text: str, position: int, field_name: str, policy: Sem
     return _bounded_int(digits, field_name, policy, position - len(digits)), position
 
 
-def _match_phase(text: str, position: int, aliases: Dict[str, str]) -> Tuple[Optional[str], int]:
+def _match_phase(text: str, position: int, aliases: Dict[str, str], continuations: Tuple[str, ...] = tuple()) -> Tuple[Optional[str], int]:
     for spelling in sorted(aliases, key=len, reverse=True):
         if not text.startswith(spelling, position):
             continue
         end = position + len(spelling)
         if end < len(text) and (("a" <= text[end] <= "z") or ("A" <= text[end] <= "Z")):
-            continue
+            tail = text[end:]
+            if not any(tail.startswith(continuation) for continuation in continuations):
+                continue
         return aliases[spelling], end
     return None, position
 
@@ -146,7 +217,7 @@ def _match_phase(text: str, position: int, aliases: Dict[str, str]) -> Tuple[Opt
 def _parse_pre(text: str, position: int, policy: SemverPolicy) -> Tuple[Optional[Tuple[str, int]], int]:
     original = position
     _separator, position = _consume_separator(text, position)
-    phase, position = _match_phase(text, position, _PRE_ALIASES)
+    phase, position = _match_phase(text, position, _PRE_ALIASES, tuple(_POST_ALIASES) + ("dev",))
     if phase is None:
         return None, original
     number, position = _consume_phase_number(text, position, "prerelease number", policy)
@@ -160,7 +231,7 @@ def _parse_post(text: str, position: int, policy: SemverPolicy) -> Tuple[Optiona
         digits, position = _scan_digits(text, position)
         return _bounded_int(digits, "postrelease number", policy, position - len(digits)), position
     _separator, position = _consume_separator(text, position)
-    phase, position = _match_phase(text, position, _POST_ALIASES)
+    phase, position = _match_phase(text, position, _POST_ALIASES, ("dev",))
     if phase is None:
         return None, original
     number, position = _consume_phase_number(text, position, "postrelease number", policy)
@@ -402,22 +473,29 @@ def parse_pep440_specifier(specifier: str, policy: Optional[Union[str, SemverPol
         if len(operand.encode("ascii")) > active_policy.max_version_bytes:
             raise _spec_error("specifier operand exceeds the configured byte bound", clause_offset, ERROR["VERSION_TOO_LARGE"])
         if operator == "===":
-            output.append(Pep440Specifier(operator, operand, None, False))
+            arbitrary = Pep440Specifier(operator, operand, None, False)
+            if arbitrary not in output:
+                output.append(arbitrary)
             continue
         wildcard = operand.endswith(".*")
         version_text = operand[:-2] if wildcard else operand
         if wildcard and operator not in ("==", "!="):
             raise _spec_error("wildcards are supported only with == and !=", clause_offset, ERROR["UNSUPPORTED_PEP440_SPECIFIER"])
-        if wildcard:
-            if not version_text or not all(piece.isdigit() for piece in version_text.split(".")):
-                raise _spec_error("wildcard prefixes must contain only numeric release components", clause_offset)
+        if wildcard and not version_text:
+            raise _spec_error("wildcard prefixes must contain at least one release component", clause_offset)
         try:
             version = parse_pep440(version_text, active_policy)
         except SemverCageError as error:
             raise _spec_error("invalid specifier version: " + error.detail, clause_offset) from error
+        if wildcard and (version.pre is not None or version.post is not None or version.dev is not None or version.local):
+            raise _spec_error("wildcard prefixes may contain only an epoch and release components", clause_offset)
+        if version.local and operator not in ("==", "!="):
+            raise _spec_error("local version labels are supported only with == and !=", clause_offset, ERROR["UNSUPPORTED_PEP440_SPECIFIER"])
         if operator == "~=" and len(version.release) < 2:
             raise _spec_error("compatible release specifiers need at least two release components", clause_offset, ERROR["UNSUPPORTED_PEP440_SPECIFIER"])
-        output.append(Pep440Specifier(operator, operand, version, wildcard))
+        specifier = Pep440Specifier(operator, operand, version, wildcard)
+        if specifier not in output:
+            output.append(specifier)
     return tuple(output)
 
 
@@ -438,6 +516,8 @@ def _cmp_result(operator: str, comparison: int) -> bool:
 
 
 def _release_prefix_matches(candidate: Pep440Version, boundary: Pep440Version) -> bool:
+    if candidate.epoch != boundary.epoch:
+        return False
     length = len(boundary.release)
     padded = _padded_release(candidate, length)
     return padded[:length] == boundary.release
@@ -457,7 +537,7 @@ def _candidate_for_specifier(candidate: Pep440Version, boundary: Pep440Version) 
 
 def _match_one(candidate: Pep440Version, specifier: Pep440Specifier) -> bool:
     if specifier.operator == "===":
-        return candidate.canonical() == specifier.operand.strip().lower().lstrip("v")
+        return candidate.canonical() == specifier.operand.strip().lower()
     boundary = specifier.version
     if boundary is None:
         return False

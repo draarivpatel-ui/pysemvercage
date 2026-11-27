@@ -8,6 +8,7 @@ TomlParseError instead of being guessed at.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from ._text import is_surrogate, validate_text
@@ -17,6 +18,12 @@ from .policy import SemverPolicy, get_policy
 
 _MAX_DEPTH = 32
 _MAX_STRING_BYTES = 65536
+_MAX_SCALAR_CHARACTERS = 256
+_SCALAR_DELIMITER_RE = re.compile(r"[ \t\r\n,#\]}]")
+_BASIC_STRING_TOKEN_RE = re.compile(r'["\\\n\r\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_MULTILINE_BASIC_TOKEN_RE = re.compile(r'(?:"""|\\|\x00-\x08\x0b\x0c\x0e-\x1f\x7f)')
+_LITERAL_STRING_TOKEN_RE = re.compile(r"['\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_MULTILINE_LITERAL_TOKEN_RE = re.compile(r"(?:'''|\x00-\x08\x0b\x0c\x0e-\x1f\x7f)")
 
 
 def _error(code: str, detail: str, position: Optional[int] = None) -> TomlParseError:
@@ -253,28 +260,35 @@ class _Parser:
             self.position += 1
         elif multiline and self.text.startswith("\r\n", self.position):
             self.position += 2
-        while not self.eof():
-            if multiline and self.text.startswith('"""', self.position):
-                self.position += 3
-                return self.check_string(output, True)
-            if not multiline and self.current() == '"':
-                self.position += 1
-                return self.check_string(output, False)
-            character = self.current()
-            if not multiline and character in "\r\n":
+        byte_size = 0
+        cursor = self.position
+        token_re = _MULTILINE_BASIC_TOKEN_RE if multiline else _BASIC_STRING_TOKEN_RE
+        while True:
+            match = token_re.search(self.text, cursor)
+            if match is None:
+                self.fail("basic string is not closed")
+            chunk = self.text[cursor:match.start()]
+            if chunk:
+                byte_size += len(chunk.encode("utf-8", "strict"))
+                if byte_size > _MAX_STRING_BYTES:
+                    self.fail("TOML string exceeds the byte bound", ERROR["TOML_TOO_LARGE"])
+                output.append(chunk)
+            token = match.group(0)
+            if (multiline and token == '"""') or (not multiline and token == '"'):
+                self.position = match.end()
+                return self.check_string(output, multiline)
+            if token == "\\":
+                self.position = match.start() + 1
+                escaped = self.parse_escape()
+                byte_size += len(escaped.encode("utf-8", "strict"))
+                if byte_size > _MAX_STRING_BYTES:
+                    self.fail("TOML string exceeds the byte bound", ERROR["TOML_TOO_LARGE"])
+                output.append(escaped)
+                cursor = self.position
+                continue
+            if not multiline and token in "\r\n":
                 self.fail("single-line basic string contains a newline")
-            self.position += 1
-            if character == "\\":
-                output.append(self.parse_escape())
-            else:
-                codepoint = ord(character)
-                raw_allowed = character == "\t" or (multiline and character in "\r\n")
-                if (codepoint < 0x20 or codepoint == 0x7F) and not raw_allowed:
-                    self.fail("TOML string contains a raw control character", ERROR["TOML_MALFORMED"])
-                output.append(character)
-            if sum(len(piece) for piece in output[-64:]) > _MAX_STRING_BYTES:
-                self.fail("TOML string exceeds the byte bound", ERROR["TOML_TOO_LARGE"])
-        self.fail("basic string is not closed")
+            self.fail("TOML string contains a raw control character", ERROR["TOML_MALFORMED"], match.start())
 
     def parse_literal_string(self, multiline: bool, key_context: bool = False) -> str:
         quote_size = 3 if multiline else 1
@@ -368,11 +382,14 @@ class _Parser:
 
     def parse_scalar_token(self) -> Any:
         start = self.position
-        while not self.eof() and self.current() not in " \t\r\n,#]}":
-            self.position += 1
-        token = self.text[start:self.position]
+        match = _SCALAR_DELIMITER_RE.search(self.text, start)
+        end = self.length if match is None else match.start()
+        self.position = end
+        token = self.text[start:end]
         if not token:
             self.fail("expected a TOML value", position=start)
+        if len(token) > _MAX_SCALAR_CHARACTERS:
+            self.fail("TOML scalar exceeds the bounded length", ERROR["TOML_TOO_LARGE"], start)
         lowered = token.lower()
         if lowered in ("inf", "+inf", "-inf"):
             return float(token.replace("+", "").replace("inf", "inf"))

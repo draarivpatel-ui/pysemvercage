@@ -1,6 +1,7 @@
 """Bounded text validation helpers shared by parsers and auditors."""
 from __future__ import annotations
 
+import re
 import unicodedata
 from typing import Optional, Tuple
 
@@ -32,14 +33,22 @@ def is_control(character: str, allow_tab: bool = False, allow_newline: bool = Fa
     return codepoint < 0x20 or codepoint == 0x7F
 
 
+_CONTROL_PATTERNS = {
+    (False, False): re.compile(r"[\x00-\x1f\x7f]"),
+    (True, False): re.compile(r"[\x00-\x08\x0a-\x1f\x7f]"),
+    (False, True): re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"),
+    (True, True): re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"),
+}
+
+
 def control_offset(text: str, allow_tab: bool = False, allow_newline: bool = False) -> Optional[int]:
-    for index, character in enumerate(text):
-        if is_control(character, allow_tab=allow_tab, allow_newline=allow_newline):
-            return index
-    return None
+    match = _CONTROL_PATTERNS[(allow_tab, allow_newline)].search(text)
+    return match.start() if match is not None else None
 
 
 def format_offset(text: str) -> Optional[int]:
+    if text.isascii():
+        return None
     for index, character in enumerate(text):
         if character in BIDI_CONTROLS or character in ZERO_WIDTH_CONTROLS:
             return index
@@ -53,11 +62,11 @@ def has_bidi(text: str) -> bool:
 
 
 def utf8_size(text: str, field: str = "input") -> int:
-    if has_surrogate(text):
-        raise SemverInputError(ERROR["UNPAIRED_SURROGATE"], field + " contains a lone UTF-16 surrogate")
     try:
         return len(text.encode("utf-8", "strict"))
     except UnicodeEncodeError as error:
+        if has_surrogate(text):
+            raise SemverInputError(ERROR["UNPAIRED_SURROGATE"], field + " contains a lone UTF-16 surrogate") from error
         raise SemverInputError(ERROR["INVALID_UTF8"], field + " is not valid Unicode scalar text") from error
 
 
@@ -91,7 +100,7 @@ def validate_text(
     offset = format_offset(value)
     if offset is not None:
         raise SemverInputError(ERROR["FORMAT_CHARACTER"], field + " contains a bidi or zero-width format character", offset)
-    if ascii_only and any(ord(character) > 0x7F for character in value):
+    if ascii_only and not value.isascii():
         offset = next(index for index, character in enumerate(value) if ord(character) > 0x7F)
         raise SemverInputError(ERROR["NON_ASCII"], field + " must contain only ASCII characters", offset)
     return value

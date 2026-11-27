@@ -11,6 +11,37 @@ from .errors import SemverCageError, SemverInputError, SemverParseError, SemverS
 from .policy import SemverPolicy, get_policy
 
 SemverLike = Union[str, "SemVer"]
+_MODEL_MAX_NUMERIC_VALUE = 2147483647
+_MODEL_MAX_IDENTIFIERS = 256
+_MODEL_MAX_IDENTIFIER_BYTES = 512
+
+
+def _validate_model_integer(value: int, field_name: str) -> None:
+    if type(value) is not int or value < 0 or value > _MODEL_MAX_NUMERIC_VALUE:
+        raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " must be a non-negative integer within the supported numeric bound")
+
+
+def _validate_model_identifiers(values: Tuple[str, ...], field_name: str, numeric_zero_rules: bool) -> None:
+    if len(values) > _MODEL_MAX_IDENTIFIERS:
+        raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " contains too many identifiers")
+    for identifier in values:
+        if type(identifier) is not str or not identifier:
+            raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " identifiers must be non-empty strings")
+        try:
+            identifier_size = len(identifier.encode("ascii"))
+        except UnicodeEncodeError as error:
+            raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " identifiers must contain only ASCII letters, digits, and hyphens") from error
+        if identifier_size > _MODEL_MAX_IDENTIFIER_BYTES:
+            raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " identifier exceeds the supported byte bound")
+        if not all(semver_identifier_character(character) for character in identifier):
+            raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " identifiers must contain only ASCII letters, digits, and hyphens")
+        if numeric_zero_rules and all("0" <= character <= "9" for character in identifier):
+            if len(identifier) > 19:
+                raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " numeric identifier exceeds the supported numeric bound")
+            if len(identifier) > 1 and identifier.startswith("0"):
+                raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " numeric identifiers must not contain leading zeros")
+            if int(identifier, 10) > _MODEL_MAX_NUMERIC_VALUE:
+                raise SemverParseError(ERROR["MALFORMED_SEMVER"], field_name + " numeric identifier exceeds the supported numeric bound")
 
 
 @harden_frozen_dataclass
@@ -29,8 +60,17 @@ class SemVer:
     build: Tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "prerelease", tuple(self.prerelease))
-        object.__setattr__(self, "build", tuple(self.build))
+        _validate_model_integer(self.major, "major version")
+        _validate_model_integer(self.minor, "minor version")
+        _validate_model_integer(self.patch, "patch version")
+        if not isinstance(self.prerelease, (list, tuple)) or not isinstance(self.build, (list, tuple)):
+            raise SemverParseError(ERROR["MALFORMED_SEMVER"], "prerelease and build metadata must be lists or tuples of identifiers")
+        prerelease = tuple(self.prerelease)
+        build = tuple(self.build)
+        _validate_model_identifiers(prerelease, "prerelease", True)
+        _validate_model_identifiers(build, "build metadata", False)
+        object.__setattr__(self, "prerelease", prerelease)
+        object.__setattr__(self, "build", build)
 
     @property
     def is_prerelease(self) -> bool:
@@ -381,7 +421,9 @@ def _scan_branch(branch: str) -> Tuple[Tuple[str, Optional[SemVer]], ...]:
         token = text[start:index]
         if not token:
             raise _spec_error(ERROR["MALFORMED_SEMVER_SPECIFIER"], "missing version after comparator", start)
-        output.extend(_expand_token(operator, token))
+        for comparator in _expand_token(operator, token):
+            if comparator not in output:
+                output.append(comparator)
     return tuple(output)
 
 
@@ -398,7 +440,9 @@ def _compile_semver_specifier(specifier: str, policy: Optional[Union[str, Semver
     for branch in text.split("||"):
         if not branch.strip():
             raise _spec_error(ERROR["MALFORMED_SEMVER_SPECIFIER"], "empty alternative in semver specifier")
-        branches.append(_scan_branch(branch.strip()))
+        scanned = _scan_branch(branch.strip())
+        if scanned not in branches:
+            branches.append(scanned)
     return tuple(branches)
 
 

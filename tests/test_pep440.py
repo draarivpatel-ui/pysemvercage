@@ -167,6 +167,11 @@ _valid_cases = [
     ("parse_local_hyphen_normalization", "1.0+abc-def", "1.0+abc.def", 0, (1, 0), None, None, None, ("abc", "def")),
     ("parse_local_underscore_normalization", "1.0+abc_def", "1.0+abc.def", 0, (1, 0), None, None, None, ("abc", "def")),
     ("parse_complex", "1!2.0rc1.post2.dev3+local.1", "1!2.0rc1.post2.dev3+local.1", 1, (2, 0), ("rc", 1), 2, 3, ("local", "1")),
+    ("parse_implicit_alpha_post", "1.0apost1", "1.0a0.post1", 0, (1, 0), ("a", 0), 1, None, ()),
+    ("parse_implicit_alpha_dev", "1.0adev1", "1.0a0.dev1", 0, (1, 0), ("a", 0), None, 1, ()),
+    ("parse_implicit_beta_dev", "1.0betadev", "1.0b0.dev0", 0, (1, 0), ("b", 0), None, 0, ()),
+    ("parse_implicit_rc_post", "1.0rcpost1", "1.0rc0.post1", 0, (1, 0), ("rc", 0), 1, None, ()),
+    ("parse_implicit_post_dev", "1.0postdev1", "1.0.post0.dev1", 0, (1, 0), None, 0, 1, ()),
 ]
 for _case in _valid_cases:
     add_case(Pep440ValidParseTests, _case[0], Pep440ValidParseTests.check_valid, *_case[1:])
@@ -312,6 +317,12 @@ _specifier_cases = [
     ("1.0.dev1", "==1.0.dev1", True, None),
     ("1.0.post1", ">1.0", True, None),
     ("1.0.post1", "==1.0", False, None),
+    ("1!1.2", "==1.*", False, True),
+    ("1!1.2", "!=1.*", True, True),
+    ("1!1.2", "==1!1.*", True, True),
+    ("0!1.2", "==1.*", True, True),
+    ("1.0+abc", "===1.0+ABC", True, True),
+    ("1.0", "===v1.0", False, True),
 ]
 for index, case in enumerate(_specifier_cases):
     add_case(Pep440SpecifierTests, "spec_{:03d}".format(index), Pep440SpecifierTests.check_specifier, *case)
@@ -337,6 +348,11 @@ _invalid_specifiers = [
     "==1.0a1x",
     "==2147483648",
     "==1.0+",
+    ">=1.0+abc",
+    "<=1.0+abc",
+    "~=1.0+abc",
+    "==1.0a1.*",
+    "==1.0+local.*",
     "><1.0",
     "==  ",
     "==1.0\x00",
@@ -345,6 +361,24 @@ _invalid_specifiers = [
 ]
 for index, specifier in enumerate(_invalid_specifiers):
     add_case(Pep440InvalidSpecifierTests, "invalid_spec_{:02d}".format(index), Pep440InvalidSpecifierTests.check_invalid_specifier, specifier)
+
+
+class Pep440ModelInvariantRegressionTests(PySemverCageTestCase):
+    def test_manual_model_rejects_unknown_prerelease_phase(self):
+        with self.assertRaises(Pep440ParseError):
+            Pep440Version(epoch=0, release=(1, 0), pre=("x", 1))
+
+    def test_manual_model_rejects_out_of_range_epoch(self):
+        with self.assertRaises(Pep440ParseError):
+            Pep440Version(epoch=2147483648, release=(1, 0))
+
+    def test_manual_model_rejects_oversized_numeric_local_identifier(self):
+        with self.assertRaises(Pep440ParseError):
+            Pep440Version(epoch=0, release=(1, 0), local=("0" * 200 + "1",))
+
+    def test_manual_model_rejects_invalid_local_shape(self):
+        with self.assertRaises(Pep440ParseError):
+            Pep440Version(epoch=0, release=(1, 0), local="abc")
 
 
 if __name__ == "__main__":

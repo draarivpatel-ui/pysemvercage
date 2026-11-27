@@ -422,5 +422,23 @@ for index, specifier in enumerate(_invalid_specifiers):
     add_case(SemverInvalidSpecifierTests, "invalid_spec_{:02d}".format(index), SemverInvalidSpecifierTests.check_invalid_specifier, specifier)
 
 
+class SemverModelInvariantRegressionTests(PySemverCageTestCase):
+    def test_manual_model_rejects_out_of_range_core_integer(self):
+        with self.assertRaises(SemverParseError):
+            SemVer(major=2147483648, minor=0, patch=0)
+
+    def test_manual_model_rejects_oversized_numeric_prerelease_identifier(self):
+        with self.assertRaises(SemverParseError):
+            SemVer(major=1, minor=0, patch=0, prerelease=("0" * 200 + "1",))
+
+    def test_manual_model_rejects_invalid_identifier_character(self):
+        with self.assertRaises(SemverParseError):
+            SemVer(major=1, minor=0, patch=0, build=("badé",))
+
+    def test_manual_model_rejects_non_sequence_prerelease(self):
+        with self.assertRaises(SemverParseError):
+            SemVer(major=1, minor=0, patch=0, prerelease="alpha")
+
+
 if __name__ == "__main__":
     unittest.main()
