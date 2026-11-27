@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pysemvercage"
+version = "1.0.0"
+description = "Zero-dependency SemVer, PEP 440, dependency specifier, and requirements security firewall"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "draarivpatel-ui contributors" }]
+keywords = [
+    "cwe-400",
+    "cwe-829",
+    "dependency-confusion",
+    "pep440",
+    "pep508",
+    "redos",
+    "requirements",
+    "security",
+    "semver",
+    "supply-chain",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Systems Administration",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.scripts]
+pysemvercage = "pysemvercage.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/draarivpatel-ui/pysemvercage"
+Repository = "https://github.com/draarivpatel-ui/pysemvercage"
+Issues = "https://github.com/draarivpatel-ui/pysemvercage/issues"
+Documentation = "https://github.com/draarivpatel-ui/pysemvercage#readme"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["pysemvercage*"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+pysemvercage = ["py.typed"]

@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+      - name: Run examples
+        run: |
+          PYTHONPATH=src python3 examples/basic_versions.py
+          PYTHONPATH=src python3 examples/requirements_audit.py
+          PYTHONPATH=src python3 examples/upgrade_gate.py
+      - name: Run CLI smoke tests
+        run: |
+          PYTHONPATH=src python3 -m pysemvercage parse 1.2.3 --kind semver --json
+          PYTHONPATH=src python3 -m pysemvercage satisfies 1.2.3 '^1.0.0' --kind semver
+          PYTHONPATH=src python3 -m pysemvercage audit-req 'requests==2.32.5' --json
+          PYTHONPATH=src python3 -m pysemvercage audit-upgrade 1.2.3 1.2.4 --json
+          PYTHONPATH=src python3 -m pysemvercage --version
+          if PYTHONPATH=src python3 -m pysemvercage audit-req 'requests>=2.0' --json; then
+            echo 'broad requirement unexpectedly passed' >&2
+            exit 1
+          else
+            code=$?
+            if [ "$code" -ne 1 ]; then
+              echo "expected audit exit 1, got $code" >&2
+              exit 1
+            fi
+          fi
+      - name: Install build tooling
+        run: python3 -m pip install build
+      - name: Build source and wheel distributions
+        run: python3 -m build
+      - name: Verify distribution contents
+        run: python3 scripts/check_dist.py dist
